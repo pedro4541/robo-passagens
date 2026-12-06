@@ -38,7 +38,7 @@ COLUNAS = [
 ]
 
 
-def buscar_voos(cfg, busca, chave):
+def buscar_voos(cfg, busca, chave, sem_cache=False):
     params = {
         "engine": "google_flights",
         "departure_id": busca["origem"],
@@ -56,12 +56,26 @@ def buscar_voos(cfg, busca, chave):
     }
     if cfg.get("max_paradas"):
         params["stops"] = cfg["max_paradas"]
+    if sem_cache:  # numa nova tentativa, pede um resultado novo em vez do guardado
+        params["no_cache"] = "true"
     url = "https://serpapi.com/search.json?" + urllib.parse.urlencode(params)
     with urllib.request.urlopen(url, timeout=90) as resp:
         dados = json.load(resp)
     if "error" in dados:
         raise RuntimeError(dados["error"])
     return dados
+
+
+def buscar_com_tentativas(cfg, busca, chave, tentativas=3, espera=20):
+    """O Google Flights às vezes responde 'sem resultados' por alguns minutos."""
+    for n in range(1, tentativas + 1):
+        try:
+            return buscar_voos(cfg, busca, chave, sem_cache=n > 1)
+        except Exception as e:
+            print(f"  tentativa {n} falhou: {e}")
+            if n == tentativas:
+                raise
+            time.sleep(espera)
 
 
 def melhor_opcao(dados):
@@ -158,7 +172,7 @@ def num(v):
     return f"{float(v):,.0f}".replace(",", ".")
 
 
-def montar_resumo(linhas, data):
+def montar_resumo(linhas, data, atualizado=False):
     """Tabela em texto de largura fixa (o Telegram não tem tabela de verdade)."""
     tab = [f"{'':7} {'Hoje':>6} {'Ontem':>6} {'Var':>6}"]
     for apelido, hoje, ontem in linhas:
@@ -172,8 +186,11 @@ def montar_resumo(linhas, data):
         else:
             tab.append(f"{apelido:7} {num(hoje):>6} {'-':>6} {'novo':>6}")
     dia = datetime.strptime(data, "%Y-%m-%d").strftime("%d/%m")
-    return (f"📊 <b>Resumo {dia}</b> · R$ por pessoa, ida e volta\n"
-            f"<pre>{html.escape(chr(10).join(tab))}</pre>\n"
+    nota = ("<i>erro = o Google Flights não respondeu; tento de novo na próxima execução</i>\n"
+            if any(h is None for _, h, _ in linhas) else "")
+    titulo = f"Resumo {dia}" + (" (atualizado)" if atualizado else "")
+    return (f"📊 <b>{titulo}</b> · R$ por pessoa, ida e volta\n"
+            f"<pre>{html.escape(chr(10).join(tab))}</pre>\n" + nota +
             "<i>5p = 5 pessoas · 1p = 1 pessoa</i>\n"
             '<a href="https://pedro4541.github.io/robo-passagens/">📈 Ver gráfico</a>')
 
@@ -214,27 +231,33 @@ def main():
     # O GitHub dispara as execuções agendadas poucas vezes por dia e em horários
     # imprevisíveis. A primeira do dia (horário de Brasília) consulta; as outras
     # não fazem nada e não gastam buscas.
+    # Se uma busca falhou mais cedo, as execuções seguintes do dia refazem só ela.
+    buscas = cfg["buscas"]
+    feitas_hoje = {h["busca"] for h in historico if dia_brasilia(h["data_consulta"]) == hoje}
+    atualizacao = False
     if os.environ.get("GITHUB_EVENT_NAME") in ("schedule", "repository_dispatch"):
-        if any(dia_brasilia(h["data_consulta"]) == hoje for h in historico):
+        buscas = [b for b in buscas if b["nome"] not in feitas_hoje]
+        if not buscas:
             print(f"Já consultei hoje ({hoje}); nada a fazer.")
             return
-    alertas, resumo, falhas = [], [], 0
+        atualizacao = bool(feitas_hoje)
+        if atualizacao:
+            print(f"Refazendo {len(buscas)} busca(s) que falharam mais cedo hoje.")
+    alertas, falhas, novas = [], 0, 0
 
-    for busca in cfg["buscas"]:
+    for busca in buscas:
         print(f"→ {busca['nome']}")
-        apelido = busca.get("apelido", busca["nome"][:7])
         try:
-            dados = buscar_voos(cfg, busca, chave)
+            dados = buscar_com_tentativas(cfg, busca, chave)
             resultado = melhor_opcao(dados)
         except Exception as e:  # segue para a próxima busca
             print(f"  erro: {e}")
-            resumo.append((apelido, None, None))
             falhas += 1
             continue
         if not resultado:
             print("  nenhum voo encontrado")
-            resumo.append((apelido, None, None))
             continue
+        novas += 1
         total, companhia, paradas, duracao = resultado
         pessoas = max(busca.get("adultos", cfg.get("adultos", 1))
                       + busca.get("criancas", cfg.get("criancas", 0)), 1)
@@ -244,10 +267,6 @@ def main():
         print(f"  {brl(preco)}/pessoa (total {brl(total)})  {companhia}  paradas={paradas}  nível={ins.get('price_level', '?')}")
 
         anteriores = [h for h in historico if h["busca"] == busca["nome"]]
-        de_ontem = [a for a in anteriores if dia_brasilia(a["data_consulta"]) < hoje]
-        # compara com o último registro de um dia anterior (ou, no 1º dia, com o anterior)
-        base = de_ontem or anteriores
-        resumo.append((apelido, preco, float(base[-1]["preco"]) if base else None))
         motivos = motivos_de_alerta(cfg, preco, anteriores)
         if motivos:
             link = ("https://www.google.com/travel/flights?hl=pt-BR&curr=BRL&q="
@@ -273,8 +292,19 @@ def main():
         })
 
     mensagens = alertas
-    if cfg.get("resumo_diario") and resumo:
-        mensagens = [montar_resumo(resumo, hoje)] + alertas
+    # o resumo é montado a partir do histórico, com TODAS as buscas do dia
+    # (numa atualização, só é enviado se alguma busca que faltava deu certo)
+    if cfg.get("resumo_diario") and (novas or not atualizacao):
+        hist = ler_historico()
+        linhas = []
+        for b in cfg["buscas"]:
+            regs = [h for h in hist if h["busca"] == b["nome"]]
+            de_hoje = [h for h in regs if dia_brasilia(h["data_consulta"]) == hoje]
+            antes = [h for h in regs if dia_brasilia(h["data_consulta"]) < hoje]
+            linhas.append((b.get("apelido", b["nome"][:7]),
+                           float(de_hoje[-1]["preco"]) if de_hoje else None,
+                           float(antes[-1]["preco"]) if antes else None))
+        mensagens = [montar_resumo(linhas, hoje, atualizacao)] + alertas
     nao_enviadas = []
     for m in mensagens:
         print("\n" + m)
@@ -284,7 +314,7 @@ def main():
         # guarda na fila; a próxima execução (mesmo as que não consultam) tenta de novo
         gravar_pendentes(ler_pendentes() + nao_enviadas)
         print(f"{len(nao_enviadas)} mensagem(ns) guardada(s) em pendentes.json para reenviar depois.")
-    if falhas == len(cfg["buscas"]):
+    if falhas == len(buscas):
         sys.exit("Todas as buscas falharam.")
 
 
