@@ -106,3 +106,6 @@ data_consulta,busca,origem,destino,ida,volta,preco,preco_total,moeda,companhia,p
 2026-12-11 10:26,Campinas (VCP) → Orlando,VCP,MCO,2027-04-24,2027-05-09,6727,33635,BRL,Azul,0,555,typical,5700,16000
 2026-12-11 10:26,São Paulo (GRU) → Orlando,GRU,MCO,2027-04-24,2027-05-09,7813,39065,BRL,LATAM,0,535,typical,5900,17000
 2026-12-11 10:26,Campinas (VCP) → Orlando · 1 pessoa (referência),VCP,MCO,2027-04-24,2027-05-09,6281,6281,BRL,Azul,0,555,typical,5700,16000
+2026-12-12 04:21,Campinas (VCP) → Orlando,VCP,MCO,2027-04-24,2027-05-09,5786,28931,BRL,Azul,0,555,typical,5700,16000
+2026-12-12 04:21,São Paulo (GRU) → Orlando,GRU,MCO,2027-04-24,2027-05-09,7477,37385,BRL,LATAM,0,535,typical,5900,17000
+2026-12-12 04:21,Campinas (VCP) → Orlando · 1 pessoa (referência),VCP,MCO,2027-04-24,2027-05-09,5787,5787,BRL,Azul,0,555,typical,5700,16000
